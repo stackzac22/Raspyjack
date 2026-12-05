@@ -3,7 +3,9 @@
 signot mesh bridge: Meshtastic radio <-> MQTT
 =============================================
 
-Owns the Pi's own Meshtastic radio (USB serial) and joins it to the fleet:
+Owns the Pi's own Meshtastic radio and joins it to the fleet. Transport is
+USB serial (stock Meshtastic firmware, MESH_PORT) or BLE (MESH_BLE, e.g. a
+GhostESP Heltec, whose Meshtastic PhoneAPI is BLE-only):
 
   UPLINK   mesh -> MQTT/Home Assistant
     signot/mesh/nodes/<!id>     retained JSON per node (name, hw, position, battery, snr, hops)
@@ -20,7 +22,12 @@ Owns the Pi's own Meshtastic radio (USB serial) and joins it to the fleet:
   never on the primary/public channel, with dedupe and a token-bucket airtime guard.
 
 Config (environment, see deploy/mesh/signot-mesh-bridge.env.example):
-  MESH_PORT            /dev/serial/by-id/... of the Pi's Meshtastic radio (required)
+  MESH_PORT            /dev/serial/by-id/... of the Pi's Meshtastic radio (serial transport)
+  MESH_BLE             BLE address or name (e.g. Ghost-2770) -- BLE transport, overrides MESH_PORT
+  MESH_BLE_ADAPTER     BlueZ adapter for MESH_BLE, e.g. hci0 (default: system default)
+  MESH_BLE_RESET_PORT  serial port that reboots the BLE radio (GhostESP stops advertising
+                       after a BLE client disconnects; the bridge pulses EN through this
+                       port before reconnecting). Optional.
   MESH_CHANNEL         channel name for alerts (default signot)
   MESH_MY_NODES        comma list of node ids to track in HA, e.g. !a1b2c3d4,!deadbeef
   MESH_KISMET_MIN_SEV  default 7
@@ -166,6 +173,8 @@ class Bridge:
         self.cfg = cfg
         self.iface_factory = iface_factory
         self.iface = None
+        self.need_reset = False
+        self.reset_radio = None  # callable that reboots the radio (BLE + MESH_BLE_RESET_PORT)
         self.chan_index = None
         self.self_id = cfg["node_name"]
         self.nodes = {}
@@ -251,7 +260,7 @@ class Bridge:
 
     # ---- radio
     def connect_radio(self):
-        self.iface = self.iface_factory(self.cfg["port"])
+        self.iface = self.iface_factory(self.radio_target())
         self.chan_index = self.find_channel()
         me = getattr(self.iface, "getMyNodeInfo", lambda: None)() or {}
         print(f"[mesh] radio up: {(me.get('user') or {}).get('longName', '?')} "
@@ -320,20 +329,35 @@ class Bridge:
             print(f"[mesh] send failed: {e}", flush=True)
 
     def on_lost(self, interface=None):
+        old = self.iface
+        if old is None or (interface is not None and interface is not old):
+            return  # already handled, or a stale/failed interface
         print("[mesh] radio connection lost", flush=True)
         self.iface = None
+        self.need_reset = True
+        if old is not None and hasattr(old, "abandon"):
+            threading.Thread(target=old.abandon, daemon=True).start()
         self.mq.publish(self.t("status"), "no-radio", qos=1, retain=True)
+
+    def radio_target(self):
+        return self.cfg.get("ble") or self.cfg["port"]
 
     def run(self):
         backoff = 3
         while not self.stop.is_set():
-            if self.iface is None and self.cfg["port"]:
+            if self.iface is not None and not getattr(self.iface, "is_alive", lambda: True)():
+                self.on_lost(self.iface)
+            if self.iface is None and self.radio_target():
+                if self.need_reset and self.reset_radio:
+                    self.reset_radio()
                 try:
                     self.connect_radio()
                     backoff = 3
+                    self.need_reset = False
                 except Exception as e:
                     print(f"[mesh] radio: {e}; retry in {backoff}s", flush=True)
                     self.iface = None
+                    self.need_reset = True
                     self.stop.wait(backoff)
                     backoff = min(backoff * 2, 120)
                     continue
@@ -346,7 +370,8 @@ class Bridge:
         self.stop.set()
         try:
             if self.iface:
-                self.iface.close()
+                # BLEInterface.close() can deadlock (meshtastic-python 2.7.x); abandon() can't
+                getattr(self.iface, "abandon", self.iface.close)()
         except Exception:
             pass
         self.mq.publish(self.t("status"), "offline", qos=1, retain=True)
@@ -355,13 +380,121 @@ class Bridge:
         self.mq.disconnect()
 
 
+def safe_ble_class():
+    """BLEInterface with two fixes for a headless, always-on bridge:
+    - picks the BlueZ adapter (MESH_BLE_ADAPTER), so it can stay off the
+      adapter Ragnar uses;
+    - on a dropped link it does NOT call close() from bleak's event loop
+      (meshtastic-python 2.7.x deadlocks there: close() -> _sendDisconnect()
+      -> write_gatt_char() waits on the loop it is running on). It reports
+      the loss instead, and abandon() tears down with timeouts."""
+    import atexit
+    from meshtastic.ble_interface import BLEInterface, BLEClient, SERVICE_UUID
+
+    class SafeBLE(BLEInterface):
+        def __init__(self, address, adapter=None, **kw):
+            self._adapter = adapter or None
+            self._dropped = False
+            self._abandoned = False
+            try:
+                super().__init__(address, **kw)
+            except Exception:
+                self.abandon()
+                raise
+
+        def _bluez(self):
+            return {"bluez": {"adapter": self._adapter}} if self._adapter else {}
+
+        def find_device(self, address):
+            with BLEClient() as c:
+                found = c.discover(timeout=10, return_adv=True, service_uuids=[SERVICE_UUID], **self._bluez())
+            want = (address or "").lower()
+            devs = [d for d, adv in found.values()
+                    if SERVICE_UUID in adv.service_uuids and (not want or want in
+                        ((d.name or "").lower(), d.address.lower()))]
+            if len(devs) != 1:
+                raise BLEInterface.BLEError(
+                    f"{len(devs)} Meshtastic BLE peripherals match '{address}' "
+                    f"(adapter {self._adapter or 'default'})", BLEInterface.BLEError.DEVICE_NOT_FOUND)
+            return devs[0]
+
+        def connect(self, address=None):
+            dev = self.find_device(address)
+            client = BLEClient(dev.address, disconnected_callback=self._on_drop, **self._bluez())
+            client.connect(timeout=20)
+            return client
+
+        def _on_drop(self, _client):  # runs on bleak's loop: never block here
+            if self._dropped or self._abandoned:
+                return
+            self._dropped = True
+            self._want_receive = False
+            threading.Thread(target=self._disconnected, daemon=True).start()
+
+        def is_alive(self):
+            c = self.client
+            return (not self._dropped and c is not None
+                    and bool(getattr(getattr(c, "bleak_client", None), "is_connected", False)))
+
+        def abandon(self):
+            if self._abandoned:
+                return
+            self._abandoned = True
+            self._want_receive = False
+            if getattr(self, "heartbeatTimer", None):
+                self.heartbeatTimer.cancel()
+            c, self.client = getattr(self, "client", None), None
+            if c is None:
+                return
+            try:
+                atexit.unregister(self._exit_handler)
+            except Exception:
+                pass
+
+            def down():
+                try:
+                    c.async_run(c.bleak_client.disconnect()).result(8)
+                except Exception:
+                    pass
+                try:
+                    c.async_run(c._stop_event_loop())
+                except Exception:
+                    pass
+            t = threading.Thread(target=down, daemon=True)
+            t.start()
+            t.join(10)
+
+    return SafeBLE
+
+
+def make_serial_reset(port, settle=12):
+    """Reboot an ESP32 through its USB-UART auto-reset (EN pulse via RTS)."""
+    def reset():
+        try:
+            import serial
+            s = serial.Serial()
+            s.port, s.baudrate, s.dtr, s.rts = port, 115200, False, False
+            s.open()
+            s.rts = True
+            time.sleep(0.15)
+            s.rts = False
+            s.close()
+            print(f"[mesh] rebooted radio via {port}; waiting {settle}s", flush=True)
+            time.sleep(settle)
+        except Exception as e:
+            print(f"[mesh] radio reset via {port} failed: {e}", flush=True)
+    return reset
+
+
 def real_iface_factory(bridge):
-    def make(port):
-        import meshtastic.serial_interface
+    def make(target):
         from pubsub import pub
         pub.subscribe(bridge.on_receive, "meshtastic.receive")
         pub.subscribe(bridge.on_lost, "meshtastic.connection.lost")
-        return meshtastic.serial_interface.SerialInterface(devPath=port)
+        if bridge.cfg.get("ble"):
+            return safe_ble_class()(target, adapter=bridge.cfg.get("ble_adapter"))
+        import meshtastic.serial_interface
+        return meshtastic.serial_interface.SerialInterface(devPath=target)
     return make
 
 
@@ -369,6 +502,9 @@ def load_cfg():
     e = os.environ.get
     return {
         "port": e("MESH_PORT", ""),
+        "ble": e("MESH_BLE", ""),
+        "ble_adapter": e("MESH_BLE_ADAPTER", ""),
+        "ble_reset_port": e("MESH_BLE_RESET_PORT", ""),
         "channel": e("MESH_CHANNEL", "signot"),
         "my_nodes": [x.strip() for x in e("MESH_MY_NODES", "").split(",") if x.strip()],
         "rate_sec": float(e("MESH_RATE_SEC", "60")),
@@ -387,11 +523,13 @@ KISMET_MIN_SEV = int(os.environ.get("MESH_KISMET_MIN_SEV", "7"))
 
 def main():
     cfg = load_cfg()
-    if not cfg["port"] and not cfg["dry_run"]:
-        sys.exit("set MESH_PORT (the Pi's Meshtastic radio, /dev/serial/by-id/...) or MESH_DRY_RUN=1")
+    if not cfg["port"] and not cfg["ble"] and not cfg["dry_run"]:
+        sys.exit("set MESH_PORT or MESH_BLE (the Pi's own Meshtastic radio) or MESH_DRY_RUN=1")
     holder = {}
-    b = Bridge(cfg, lambda port: real_iface_factory(holder["b"])(port))
+    b = Bridge(cfg, lambda target: real_iface_factory(holder["b"])(target))
     holder["b"] = b
+    if cfg["ble"] and cfg["ble_reset_port"]:
+        b.reset_radio = make_serial_reset(cfg["ble_reset_port"])
     signal.signal(signal.SIGTERM, lambda *_: b.stop.set())
     signal.signal(signal.SIGINT, lambda *_: b.stop.set())
     try:
